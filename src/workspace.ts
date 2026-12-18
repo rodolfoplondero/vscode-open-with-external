@@ -6,6 +6,7 @@ import { normalizeExtensions } from './preload';
 
 const skippedFolders = new Set(['.git', 'node_modules', '.venv', 'venv', 'dist', 'build']);
 type Exclusion = boolean | { when: string };
+const isUncPath = (filePath: string): boolean => /^(\\\\|\/\/)/.test(filePath);
 
 /** Bounded filename search, with per-root settings and no document reads. */
 export async function scanWorkspace(values: string[], signal: AbortSignal): Promise<string[]> {
@@ -22,7 +23,7 @@ export async function scanWorkspace(values: string[], signal: AbortSignal): Prom
   let examined = 0;
   try {
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
-      if (folder.uri.scheme !== 'file' || examined >= 5000) continue;
+      if (folder.uri.scheme !== 'file' || isUncPath(folder.uri.fsPath) || examined >= 5000) continue;
       signal.throwIfAborted();
       const exclusions = ['files', 'search'].flatMap(section => Object.entries(
         vscode.workspace.getConfiguration(section, folder.uri).get<Record<string, Exclusion>>('exclude', {})
@@ -42,7 +43,7 @@ export async function scanWorkspace(values: string[], signal: AbortSignal): Prom
       examined += remaining.length;
       for (const file of remaining) {
         signal.throwIfAborted();
-        if (file.scheme !== 'file') continue;
+        if (file.scheme !== 'file' || isUncPath(file.fsPath)) continue;
         const extension = path.win32.extname(file.fsPath).toLowerCase();
         if (!extensions.includes(extension) || representatives.has(extension)) continue;
         const relative = path.win32.relative(folder.uri.fsPath, file.fsPath).replace(/\\/g, '/');
@@ -60,11 +61,14 @@ export async function scanWorkspace(values: string[], signal: AbortSignal): Prom
           const candidate = path.win32.join(folder.uri.fsPath, matched);
           const basename = path.win32.basename(candidate, path.win32.extname(candidate));
           const sibling = path.win32.join(path.win32.dirname(candidate), value.when.replace(/\$\(basename\)/g, basename));
-          try { await fs.stat(sibling); excluded = true; break; } catch { /* No matching sibling. */ }
+          const siblingRelative = path.win32.relative(folder.uri.fsPath, sibling).replace(/\\/g, '/');
+          if (siblingRelative === '..' || siblingRelative.startsWith('../') || path.win32.isAbsolute(siblingRelative)) continue;
+          try { await fs.lstat(sibling); excluded = true; break; } catch { /* No matching sibling. */ }
         }
         if (excluded) continue;
         try {
-          if ((await fs.stat(file.fsPath)).isFile()) representatives.set(extension, file.fsPath);
+          const stats = await fs.lstat(file.fsPath);
+          if (stats.isFile() && !stats.isSymbolicLink()) representatives.set(extension, file.fsPath);
         } catch { /* Try another accessible file of this type. */ }
         if (representatives.size === extensions.length) break;
       }

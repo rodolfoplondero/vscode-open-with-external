@@ -25,9 +25,11 @@ function scanner(t, roots, find, options = {}) {
   Module._load = function(id, parent, ...rest) {
     if (parent?.filename.endsWith('workspace.js')) {
       if (id === 'vscode') return vscode;
-      if (id === 'node:fs/promises') return { stat: async target => {
+      if (id === 'node:fs/promises') return { lstat: async target => {
+        if (options.statCalls) options.statCalls.push(target);
         if ((options.missing ?? []).includes(target)) throw new Error('not accessible');
-        return { isFile: () => !target.endsWith('folder.pdf') };
+        const isSymlink = (options.symlinks ?? []).includes(target);
+        return { isFile: () => !isSymlink && !target.endsWith('folder.pdf'), isSymbolicLink: () => isSymlink };
       } };
     }
     return originalLoad.call(this, id, parent, ...rest);
@@ -79,4 +81,21 @@ test('cancelled search cancels the VS Code token and discards late results', asy
   });
   await assert.rejects(scan(['.txt'], controller.signal), { name: 'AbortError' });
   assert.equal(calls.length, 1);
+});
+
+test('scan skips UNC roots, UNC files, symlinks, and sibling traversal outside the workspace', async t => {
+  const statCalls = [];
+  const { scan, calls } = scanner(t, [file('\\\\attacker\\share'), file('C:\\p')], async () => [
+    file('\\\\attacker\\share\\leak.txt'),
+    file('C:\\p\\link.txt'),
+    file('C:\\p\\safe.js'),
+    file('C:\\p\\real.txt')
+  ], {
+    files: { '**/*.js': { when: '..\\..\\Windows\\win.ini' } },
+    symlinks: ['C:\\p\\link.txt'],
+    statCalls
+  });
+  assert.deepEqual(await scan(['.txt', '.js'], new AbortController().signal), ['C:\\p\\safe.js', 'C:\\p\\real.txt']);
+  assert.equal(calls.length, 1);
+  assert.ok(!statCalls.some(target => target.includes('attacker') || target.includes('win.ini')));
 });

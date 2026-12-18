@@ -31,8 +31,8 @@ export async function runOpenExternal(
       return 'unsupported';
     }
     const file = target ?? host.activeFile();
-    if (!file || file.scheme !== 'file') {
-      await host.error('Select a saved local file on Windows. Remote files and untitled documents are not supported.');
+    if (!file || file.scheme !== 'file' || /^(\\\\|\/\/)/.test(file.fsPath)) {
+      await host.error('Select a saved local file on Windows. Network shares, remote files, and untitled documents are not supported.');
       return 'invalid';
     }
     if (!await host.isFile(file.fsPath)) {

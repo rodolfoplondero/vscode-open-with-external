@@ -4,7 +4,7 @@ const Module = require('node:module');
 
 function activate(t, overrides = {}, settings = {}) {
   const calls = { info: [], errors: [], pickers: [], lists: 0, disposed: 0, scans: 0, files: [], config: settings.config ?? {} };
-  let command, onConfigurationChange, onFoldersChange, onTabsChange;
+  let command, onConfigurationChange, onFoldersChange, onTabsChange, onGrantTrust;
   const bridge = {
     getCached: () => undefined,
     list: async file => { calls.lists++; calls.files.push(file); return [
@@ -30,6 +30,7 @@ function activate(t, overrides = {}, settings = {}) {
     RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } },
     QuickPickItemKind: { Separator: -1 }, ProgressLocation: { Notification: 15 },
     workspace: {
+      isTrusted: settings.isTrusted ?? true,
       textDocuments: [],
       workspaceFolders: settings.folders ?? [],
       findFiles: async (_include, _exclude, _limit, token) => { calls.scans++; return settings.find?.(token) ?? []; },
@@ -37,6 +38,7 @@ function activate(t, overrides = {}, settings = {}) {
         ? (key === 'cacheDurationMinutes' ? calls.minutes ?? calls.config[key] ?? fallback : calls.config[key] ?? fallback)
         : {} }),
       onDidChangeWorkspaceFolders: callback => { onFoldersChange = callback; return { dispose() {} }; },
+      onDidGrantWorkspaceTrust: callback => { onGrantTrust = callback; return { dispose() {} }; },
       onDidChangeConfiguration: callback => { onConfigurationChange = callback; return { dispose() {} }; }
     },
     commands: { registerCommand: (id, callback) => { calls.commandId = id; command = callback; return { dispose() {} }; } },
@@ -72,7 +74,10 @@ function activate(t, overrides = {}, settings = {}) {
     if (/[/\\](extension|workspace)\.js$/.test(parent?.filename ?? '')) {
       if (id === 'vscode') return vscode;
       if (id === './windows') return { WindowsBridge: class { constructor(_path, _runner, minutes) { calls.cacheMinutes = minutes; return bridge; } } };
-      if (id === 'node:fs/promises') return { stat: async () => ({ isFile: () => true }) };
+      if (id === 'node:fs/promises') return {
+        stat: async () => ({ isFile: () => true }),
+        lstat: async () => ({ isFile: () => true, isSymbolicLink: () => false })
+      };
     }
     return originalLoad.call(this, id, parent, ...rest);
   };
@@ -85,6 +90,7 @@ function activate(t, overrides = {}, settings = {}) {
   } finally { Module._load = originalLoad; }
   return { calls, state, run: (uri = { scheme: 'file', fsPath: 'C:\\report.txt' }) => command(uri),
     runActive: () => command(undefined),
+    grantTrust: () => { vscode.workspace.isTrusted = true; onGrantTrust(); },
     tabsChange: () => onTabsChange(),
     foldersChange: () => onFoldersChange(),
     configurationChange: relevant => onConfigurationChange({ affectsConfiguration: () => relevant }) };
@@ -183,6 +189,7 @@ for (const [name, settings] of [
   ['empty extension list', { config: { preloadExtensions: [] }, folders: [localFolder] }],
   ['no folder', {}],
   ['remote folder', { folders: [{ uri: { scheme: 'vscode-remote', fsPath: '/remote' } }] }],
+  ['untrusted workspace', { folders: [localFolder], isTrusted: false }],
   ['non-Windows', { folders: [localFolder], platform: 'linux' }]
 ]) test(`startup skips preloading with ${name}`, async t => {
   const { calls } = activate(t, {}, settings);
@@ -298,6 +305,7 @@ for (const [name, overrides, settings] of [
   ['a non-file tab', {}, { tab: { uri: { scheme: 'untitled', fsPath: 'Untitled-1.txt' } } }],
   ['an extensionless file', {}, { tab: { uri: { scheme: 'file', fsPath: 'C:\\docs\\LICENSE' } } }],
   ['a tab without a file', {}, { tab: {} }],
+  ['untrusted workspace', {}, { isTrusted: false }],
   ['non-Windows', {}, { platform: 'linux' }]
 ]) test(`tab warming is skipped for ${name}`, async t => {
   const { calls } = await warmed(t, overrides, settings);
@@ -400,4 +408,17 @@ test('MRU preserves handler identity alongside Recently used when application na
   assert.equal(picker.items[0].description, 'Recently used · D:\\Other\\Editor.exe');
   picker.hide();
   await done;
+});
+
+test('granting workspace trust starts preloading', async t => {
+  const { calls, grantTrust } = activate(t, {}, {
+    folders: [localFolder],
+    isTrusted: false,
+    find: () => [{ scheme: 'file', fsPath: 'C:\\project\\one.pdf' }]
+  });
+  await tick();
+  assert.equal(calls.scans, 0);
+  grantTrust();
+  await tick(); await tick();
+  assert.equal(calls.scans, 1);
 });

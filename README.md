@@ -11,7 +11,7 @@ A **VS Code extension for Windows**: right-click a file, choose **Open With Exte
   code --install-extension rodolfoplondero.open-with-external
   ```
 - **Open VSX (VSCodium and compatible editors):** install from the [Open VSX listing](https://open-vsx.org/extension/rodolfoplondero/open-with-external).
-- **Manual VSIX:** download `open-with-external-0.3.0.vsix` from [GitHub Releases](https://github.com/rodolfoplondero/vscode-open-with-external/releases) and install via **Extensions (`Ctrl+Shift+X`) → … → Install from VSIX…** or `code --install-extension .\open-with-external-0.3.0.vsix`.
+- **Manual VSIX:** download `open-with-external-0.3.1.vsix` from [GitHub Releases](https://github.com/rodolfoplondero/vscode-open-with-external/releases) and install via **Extensions (`Ctrl+Shift+X`) → … → Install from VSIX…** or `code --install-extension .\open-with-external-0.3.1.vsix`.
 
 Requires **Windows 10/11** (Windows PowerShell 5.1) and **VS Code 1.96+**. No Node.js or build tools are required.
 
@@ -53,7 +53,7 @@ To open a `.docx` file with another editor, select **Choose Another Application 
 
 ## Limitations
 
-- Local Windows files only — WSL, SSH, containers, virtual file systems, folders, and unsaved untitled files are not supported.
+- Local Windows files only — network shares (UNC), WSL, SSH, containers, virtual file systems, folders, and unsaved untitled files are not supported.
 - Corporate policies blocking PowerShell or `Add-Type` may prevent discovery and launching.
 - Makes no network requests and collects no telemetry.
 

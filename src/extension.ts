@@ -49,21 +49,24 @@ export function activate(context: vscode.ExtensionContext): void {
   const bridge = new WindowsBridge(context.extensionPath, undefined, () =>
     vscode.workspace.getConfiguration('openWithExternal').get<number>('cacheDurationMinutes', 5));
   const preloader = new Preloader(scanWorkspace, bridge);
+  const isWorkspaceTrusted = () => vscode.workspace.isTrusted !== false;
   const restartPreloading = () => {
     const config = vscode.workspace.getConfiguration('openWithExternal');
-    const enabled = process.platform === 'win32' && config.get<boolean>('preloadEnabled', true)
+    const enabled = process.platform === 'win32' && isWorkspaceTrusted() && config.get<boolean>('preloadEnabled', true)
       && config.get<number>('cacheDurationMinutes', 5) > 0
       && vscode.workspace.workspaceFolders?.some(folder => folder.uri.scheme === 'file');
     preloader.restart(enabled ? config.get<string[]>('preloadExtensions', defaultPreloadExtensions) : []);
   };
   context.subscriptions.push({ dispose: () => bridge.dispose?.() }, preloader, vscode.workspace.onDidChangeWorkspaceFolders(restartPreloading));
+  const trustSubscription = vscode.workspace.onDidGrantWorkspaceTrust?.(restartPreloading);
+  if (trustSubscription) context.subscriptions.push(trustSubscription);
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
     if (event.affectsConfiguration('openWithExternal.cacheDurationMinutes')) bridge.clearCache();
     if (['openWithExternal', 'files.exclude', 'search.exclude'].some(key => event.affectsConfiguration(key))) restartPreloading();
   }));
   const warmingEnabled = () => {
     const config = vscode.workspace.getConfiguration('openWithExternal');
-    return process.platform === 'win32' && config.get<boolean>('preloadEnabled', true)
+    return process.platform === 'win32' && isWorkspaceTrusted() && config.get<boolean>('preloadEnabled', true)
       && config.get<number>('cacheDurationMinutes', 5) > 0;
   };
   const activeTabUri = (): vscode.Uri | undefined =>
