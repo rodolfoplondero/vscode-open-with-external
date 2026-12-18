@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.5 — 2026-12-18
+
+- Keep the README focused solely on end-user installation and usage instructions.
+
 ## 0.2.4 — 2026-12-17
 
 - Streamline the README with Marketplace and Open VSX install instructions and move contributor/validation details to `docs/development.md`.
