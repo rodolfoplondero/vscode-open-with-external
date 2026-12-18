@@ -15,7 +15,13 @@ function activate(t, overrides = {}, settings = {}) {
     clearCache: () => { calls.clears = (calls.clears ?? 0) + 1; },
     open: async () => {}, native: async () => {}, ...overrides
   };
+  const state = new Map(Object.entries(settings.globalState ?? {}));
+  const globalState = {
+    get: (key, fallback) => state.has(key) ? state.get(key) : fallback,
+    update: async (key, value) => { state.set(key, value); }
+  };
   const vscode = {
+    ThemeIcon: class { constructor(id) { this.id = id; } },
     CancellationTokenSource: class {
       token = { isCancellationRequested: false };
       cancel() { this.token.isCancellationRequested = true; }
@@ -36,14 +42,16 @@ function activate(t, overrides = {}, settings = {}) {
     commands: { registerCommand: (id, callback) => { calls.commandId = id; command = callback; return { dispose() {} }; } },
     window: {
       createQuickPick: () => {
-        const listeners = { accept: [], hide: [] };
+        const listeners = { accept: [], hide: [], button: [] };
         const picker = {
-          items: [], activeItems: [], selectedItems: [], busy: false,
+          items: [], activeItems: [], selectedItems: [], buttons: [], busy: false,
           onDidAccept: callback => { listeners.accept.push(callback); return { dispose() {} }; },
           onDidHide: callback => { listeners.hide.push(callback); return { dispose() {} }; },
+          onDidTriggerButton: callback => { listeners.button.push(callback); return { dispose() {} }; },
           show() { calls.pickers.push(picker); },
           hide() { listeners.hide.forEach(callback => callback()); },
           accept(item) { picker.selectedItems = [item]; listeners.accept.forEach(callback => callback()); },
+          triggerButton(button) { listeners.button.forEach(callback => callback(button)); },
           dispose() { calls.disposed++; }
         };
         return picker;
@@ -72,10 +80,12 @@ function activate(t, overrides = {}, settings = {}) {
     delete require.cache[require.resolve('../dist/extension.js')];
     delete require.cache[require.resolve('../dist/workspace.js')];
     const subscriptions = [];
-    require('../dist/extension.js').activate({ extensionPath: '', subscriptions });
+    require('../dist/extension.js').activate({ extensionPath: '', subscriptions, globalState });
     t.after(() => subscriptions.forEach(subscription => subscription.dispose()));
   } finally { Module._load = originalLoad; }
-  return { calls, run: () => command({ scheme: 'file', fsPath: 'C:\\report.txt' }), tabsChange: () => onTabsChange(),
+  return { calls, state, run: (uri = { scheme: 'file', fsPath: 'C:\\report.txt' }) => command(uri),
+    runActive: () => command(undefined),
+    tabsChange: () => onTabsChange(),
     foldersChange: () => onFoldersChange(),
     configurationChange: relevant => onConfigurationChange({ affectsConfiguration: () => relevant }) };
 }
@@ -120,12 +130,15 @@ test('picker shows only the Windows option and a busy bar until the applications
   finish([{ name: 'Editor', id: 'editor', recommended: true }]);
   await tick();
   assert.equal(picker.busy, false);
-  assert.deepEqual(picker.items.map(item => item.label), ['Editor', '', 'Refresh Applications', 'Choose Another Application in Windows\u2026']);
+  assert.deepEqual(picker.items.map(item => item.label), ['Editor', '', 'Choose Another Application in Windows\u2026']);
+  assert.equal(picker.buttons.length, 1);
+  assert.equal(picker.buttons[0].tooltip, 'Refresh Applications');
+  assert.equal(picker.buttons[0].iconPath.id, 'refresh');
   picker.hide();
   await done;
 });
 
-test('Refresh Applications keeps the picker open, shows the busy bar and replaces the list', async t => {
+test('Refresh Applications title button keeps the picker open, shows the busy bar and replaces the list', async t => {
   let queries = 0, finish;
   const first = [{ name: 'Old', id: 'old', recommended: true }];
   const { calls, run } = activate(t, { list: (_file, _signal, force) => {
@@ -135,7 +148,7 @@ test('Refresh Applications keeps the picker open, shows the busy bar and replace
   const done = run();
   await tick(); await tick();
   const picker = calls.pickers[0];
-  picker.accept(picker.items.find(item => item.label === 'Refresh Applications'));
+  picker.triggerButton(picker.buttons[0]);
   await tick();
   assert.equal(picker.busy, true);
   assert.equal(calls.pickers.length, 1);
@@ -334,11 +347,57 @@ test('a failed explicit refresh keeps the list and reports the failure', async t
   const done = run();
   await tick(); await tick();
   const picker = calls.pickers[0];
-  picker.accept(picker.items.find(item => item.label === 'Refresh Applications'));
+  picker.triggerButton(picker.buttons[0]);
   await tick(); await tick();
   assert.equal(picker.busy, false);
   assert.equal(picker.items[0].label, 'Editor');
   assert.match(calls.errors[0], /policy blocked/);
+  picker.hide();
+  await done;
+});
+
+test('Command Palette invocation falls back to the active non-text tab', async t => {
+  const { calls, runActive } = activate(t, {}, { tab: { uri: { scheme: 'file', fsPath: 'C:\\images\\photo.png' } } });
+  const done = runActive();
+  await tick(); await tick();
+  assert.deepEqual(calls.files, ['C:\\images\\photo.png']);
+  assert.equal(calls.errors.length, 0);
+  calls.pickers[0].hide();
+  await done;
+});
+
+test('most recently used application for an extension is pinned to the top with a subtle label', async t => {
+  const opened = [];
+  const { calls, run } = activate(t, {
+    open: async (file, id) => { opened.push([file, id]); }
+  });
+  const first = run({ scheme: 'file', fsPath: 'C:\\notes.txt' });
+  await tick(); await tick();
+  const firstPicker = calls.pickers[0];
+  assert.equal(firstPicker.items[2].label, 'Viewer');
+  firstPicker.accept(firstPicker.items[2]);
+  await first;
+  assert.deepEqual(opened, [['C:\\notes.txt', 'C:\\Viewer.exe']]);
+
+  const second = run({ scheme: 'file', fsPath: 'D:\\other.TXT' });
+  await tick(); await tick();
+  const secondPicker = calls.pickers[1];
+  assert.equal(secondPicker.items[0].label, 'Viewer');
+  assert.equal(secondPicker.items[0].description, 'Recently used');
+  assert.equal(secondPicker.matchOnDescription, false);
+  secondPicker.hide();
+  await second;
+});
+
+test('MRU preserves handler identity alongside Recently used when application names repeat', async t => {
+  const { calls, run } = activate(t, {}, {
+    globalState: { 'openWithExternal.lastUsedByExtension': { '.txt': 'D:\\Other\\Editor.exe' } }
+  });
+  const done = run({ scheme: 'file', fsPath: 'C:\\notes.txt' });
+  await tick(); await tick();
+  const picker = calls.pickers[0];
+  assert.equal(picker.items[0].label, 'Editor');
+  assert.equal(picker.items[0].description, 'Recently used · D:\\Other\\Editor.exe');
   picker.hide();
   await done;
 });

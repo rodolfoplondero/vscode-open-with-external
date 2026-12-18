@@ -5,20 +5,33 @@ import { isCompatibleHandler } from './compatibility';
 export interface App { id: string; name: string; recommended: boolean }
 export interface BridgeRequest { action: 'list' | 'open' | 'native'; filePath: string; handlerId?: string }
 export type Runner = (request: BridgeRequest, signal?: AbortSignal) => Promise<string>;
+export type DisposableRunner = Runner & { dispose(): void };
 type Spawner = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const QUERY_TIMEOUT_MS = 30_000;
+
+function powerShellExecutable(): string {
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  return path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+function powerShellArgs(extensionPath: string, worker: boolean): string[] {
+  const args = [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-Sta', '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(extensionPath, 'scripts', 'bridge.ps1')
+  ];
+  if (worker) args.push('-Worker');
+  return args;
+}
 
 export function createPowerShellRunner(extensionPath: string, spawnProcess: Spawner = spawn): Runner {
   return (request, signal) => new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     // Only the packaged script is executable text. File paths and IDs go through stdin.
-    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
-    const executable = path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const child = spawnProcess(executable, [
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-Sta', '-ExecutionPolicy', 'Bypass',
-      '-File', path.join(extensionPath, 'scripts', 'bridge.ps1')
-    ], {
+    const child = spawnProcess(powerShellExecutable(), powerShellArgs(extensionPath, false), {
       shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: request.action === 'native' ? 0 : 30_000, signal
+      timeout: request.action === 'native' ? 0 : QUERY_TIMEOUT_MS, signal
     });
     let stdout = '', stderr = '', length = 0;
     let cancellation: Error | undefined;
@@ -32,7 +45,7 @@ export function createPowerShellRunner(extensionPath: string, spawnProcess: Spaw
     child.stderr?.setEncoding('utf8');
     const collect = (chunk: string, errorStream: boolean) => {
       length += Buffer.byteLength(chunk);
-      if (length > 4 * 1024 * 1024) {
+      if (length > MAX_RESPONSE_BYTES) {
         child.kill();
         reject(new Error('The Windows response exceeded the size limit.'));
         return;
@@ -53,10 +66,202 @@ export function createPowerShellRunner(extensionPath: string, spawnProcess: Spaw
   });
 }
 
+interface QueuedRequest {
+  request: BridgeRequest;
+  signal?: AbortSignal;
+  resolve: (value: string) => void;
+  reject: (error: unknown) => void;
+  cleanupAbort?: () => void;
+}
+
+interface ActiveRequest extends QueuedRequest {
+  timer: ReturnType<typeof setTimeout>;
+  abortError?: unknown;
+  timedOut?: boolean;
+  oversized?: boolean;
+}
+
+export function createPersistentPowerShellRunner(
+  extensionPath: string,
+  spawnProcess: Spawner = spawn,
+  timeoutMs: number = QUERY_TIMEOUT_MS
+): DisposableRunner {
+  const oneShot = createPowerShellRunner(extensionPath, spawnProcess);
+  const queue: QueuedRequest[] = [];
+  let worker: ChildProcess | undefined;
+  let active: ActiveRequest | undefined;
+  let closing: Promise<void> | undefined;
+  let resolveClosing: (() => void) | undefined;
+  let stdoutBuffer = '';
+  let stderrBuffer = '';
+  let spawnError: Error | undefined;
+  let disposed = false;
+
+  const killWorker = () => {
+    if (!worker || closing) return;
+    closing = new Promise<void>(resolve => { resolveClosing = resolve; });
+    try { worker.kill(); } catch { /* Process may have already exited. */ }
+  };
+
+  const finishActive = (outcome: { value: string } | { error: unknown }) => {
+    const current = active;
+    if (!current) return;
+    active = undefined;
+    clearTimeout(current.timer);
+    current.cleanupAbort?.();
+    if ('value' in outcome) current.resolve(outcome.value);
+    else current.reject(outcome.error);
+  };
+
+  const handleLine = (raw: string) => {
+    const line = raw.replace(/^\uFEFF/, '').trim();
+    if (!line || !active) return;
+    try {
+      const parsed = JSON.parse(line) as { ok?: boolean; data?: unknown; error?: unknown };
+      if (parsed && parsed.ok === true && 'data' in parsed) {
+        finishActive({ value: JSON.stringify(parsed.data) });
+      } else if (parsed && parsed.ok === false && typeof parsed.error === 'string') {
+        finishActive({ error: new Error(parsed.error) });
+      } else {
+        finishActive({ error: new Error('Invalid response from Windows.') });
+      }
+    } catch {
+      finishActive({ error: new Error('Invalid response from Windows.') });
+    }
+    drain();
+  };
+
+  const ensureWorker = (): ChildProcess => {
+    if (worker) return worker;
+    stdoutBuffer = '';
+    stderrBuffer = '';
+    spawnError = undefined;
+    const child = spawnProcess(powerShellExecutable(), powerShellArgs(extensionPath, true), {
+      shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
+    });
+    worker = child;
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.on('error', error => {
+      spawnError = error;
+      if (worker === child) worker = undefined;
+      finishActive({ error });
+      const done = resolveClosing;
+      closing = undefined;
+      resolveClosing = undefined;
+      done?.();
+      drain();
+    });
+    child.stdin?.on('error', () => { /* Reported via close/error if an active request fails. */ });
+    child.stdout?.on('data', (chunk: string) => {
+      stdoutBuffer += chunk;
+      if (Buffer.byteLength(stdoutBuffer) > MAX_RESPONSE_BYTES) {
+        if (active) active.oversized = true;
+        stdoutBuffer = '';
+        killWorker();
+        return;
+      }
+      let index: number;
+      while ((index = stdoutBuffer.indexOf('\n')) !== -1) {
+        const line = stdoutBuffer.slice(0, index);
+        stdoutBuffer = stdoutBuffer.slice(index + 1);
+        handleLine(line);
+      }
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      if (Buffer.byteLength(stderrBuffer) + Buffer.byteLength(chunk) <= MAX_RESPONSE_BYTES) {
+        stderrBuffer += chunk;
+      }
+    });
+    child.on('close', (code, exitSignal) => {
+      if (worker === child) worker = undefined;
+      const current = active;
+      if (current) {
+        if (current.abortError !== undefined) finishActive({ error: current.abortError });
+        else if (current.oversized) finishActive({ error: new Error('The Windows response exceeded the size limit.') });
+        else if (current.timedOut) finishActive({ error: new Error('The Windows query was interrupted or exceeded 30 seconds.') });
+        else if (spawnError) finishActive({ error: spawnError });
+        else finishActive({ error: new Error(exitSignal
+          ? 'The Windows query was interrupted or exceeded 30 seconds.'
+          : (stderrBuffer.trim() || `PowerShell exited with code ${code}.`)) });
+      }
+      stdoutBuffer = '';
+      stderrBuffer = '';
+      const done = resolveClosing;
+      closing = undefined;
+      resolveClosing = undefined;
+      done?.();
+      drain();
+    });
+    return child;
+  };
+
+  const drain = () => {
+    if (disposed || active || closing || queue.length === 0) return;
+    const next = queue.shift()!;
+    const timer = setTimeout(() => {
+      if (active === current) {
+        current.timedOut = true;
+        killWorker();
+      }
+    }, timeoutMs);
+    const current: ActiveRequest = { ...next, timer };
+    active = current;
+    const child = ensureWorker();
+    if (!worker) return;
+    child.stdin?.write(JSON.stringify(current.request) + '\n', 'utf8');
+  };
+
+  const runner = ((request: BridgeRequest, signal?: AbortSignal): Promise<string> => {
+    if (request.action === 'native') return oneShot(request, signal);
+    return new Promise((resolve, reject) => {
+      if (disposed) { reject(new Error('The Windows worker has been disposed.')); return; }
+      try { signal?.throwIfAborted(); } catch (error) { reject(error); return; }
+      const entry: QueuedRequest = { request, signal, resolve, reject };
+      if (signal) {
+        const onAbort = () => {
+          const queuedIndex = queue.indexOf(entry);
+          if (queuedIndex !== -1) {
+            queue.splice(queuedIndex, 1);
+            reject(signal.reason);
+            return;
+          }
+          if (active && active.request === entry.request && active.resolve === entry.resolve) {
+            active.abortError = signal.reason;
+            killWorker();
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        entry.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+      queue.push(entry);
+      drain();
+    });
+  }) as DisposableRunner;
+
+  runner.dispose = () => {
+    disposed = true;
+    while (queue.length > 0) {
+      const entry = queue.shift()!;
+      entry.cleanupAbort?.();
+      entry.reject(new Error('The Windows worker has been disposed.'));
+    }
+    if (worker) {
+      const child = worker;
+      worker = undefined;
+      try { child.stdin?.end(); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+    }
+  };
+
+  return runner;
+}
+
 interface Query { promise: Promise<App[]>; controller: AbortController; pending: number; keepAlive: number }
 
 export class WindowsBridge {
   private readonly run: Runner;
+  private readonly disposeRunner?: () => void;
   private readonly cache = new Map<string, { apps: App[]; savedAt: number }>();
   private readonly inflight = new Map<string, Query>();
   constructor(
@@ -64,7 +269,17 @@ export class WindowsBridge {
     private readonly cacheMinutes: () => number = () => 0,
     private readonly now: () => number = Date.now
   ) {
-    this.run = runner ?? createPowerShellRunner(extensionPath);
+    if (runner) {
+      this.run = runner;
+    } else {
+      const persistent = createPersistentPowerShellRunner(extensionPath);
+      this.run = persistent;
+      this.disposeRunner = () => persistent.dispose();
+    }
+  }
+  dispose(): void {
+    this.clearCache();
+    this.disposeRunner?.();
   }
   /** The cached list for this format, even when older than the configured duration. */
   peek(filePath: string): { apps: App[]; stale: boolean } | undefined {

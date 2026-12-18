@@ -7,22 +7,39 @@ import { WindowsBridge } from './windows';
 import { defaultPreloadExtensions, normalizeExtensions, Preloader } from './preload';
 import { scanWorkspace } from './workspace';
 
-interface AppItem extends vscode.QuickPickItem { choice?: Choice | { kind: 'refresh' } }
+const LAST_USED_KEY = 'openWithExternal.lastUsedByExtension';
 
-function buildItems(apps: App[]): AppItem[] {
+interface AppItem extends vscode.QuickPickItem { choice?: Choice }
+
+function buildItems(apps: App[], lastUsedId?: string): AppItem[] {
+  const normalizedLastUsed = lastUsedId?.toLowerCase();
+  const ordered = normalizedLastUsed
+    ? [...apps].sort((a, b) =>
+      Number(b.id.toLowerCase() === normalizedLastUsed) - Number(a.id.toLowerCase() === normalizedLastUsed))
+    : apps;
   const nameCounts = new Map<string, number>();
-  for (const app of apps) {
+  for (const app of ordered) {
     const name = app.name.toLocaleLowerCase();
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
-  const items: AppItem[] = apps.map(app => ({
-    label: app.name,
-    description: nameCounts.get(app.name.toLocaleLowerCase())! > 1 ? app.id : undefined,
-    choice: { kind: 'app', app }
-  }));
-  if (apps.length > 0) {
+  const items: AppItem[] = ordered.map(app => {
+    const isRecent = normalizedLastUsed !== undefined && app.id.toLowerCase() === normalizedLastUsed;
+    const isDuplicate = nameCounts.get(app.name.toLocaleLowerCase())! > 1;
+    const description = isRecent && isDuplicate
+      ? `Recently used · ${app.id}`
+      : isRecent
+        ? 'Recently used'
+        : isDuplicate
+          ? app.id
+          : undefined;
+    return {
+      label: app.name,
+      description,
+      choice: { kind: 'app', app }
+    };
+  });
+  if (ordered.length > 0) {
     items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
-    items.push({ label: 'Refresh Applications', alwaysShow: true, choice: { kind: 'refresh' } });
   }
   items.push({ label: 'Choose Another Application in Windows…', alwaysShow: true, choice: { kind: 'native' } });
   return items;
@@ -39,7 +56,7 @@ export function activate(context: vscode.ExtensionContext): void {
       && vscode.workspace.workspaceFolders?.some(folder => folder.uri.scheme === 'file');
     preloader.restart(enabled ? config.get<string[]>('preloadExtensions', defaultPreloadExtensions) : []);
   };
-  context.subscriptions.push(preloader, vscode.workspace.onDidChangeWorkspaceFolders(restartPreloading));
+  context.subscriptions.push({ dispose: () => bridge.dispose?.() }, preloader, vscode.workspace.onDidChangeWorkspaceFolders(restartPreloading));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
     if (event.affectsConfiguration('openWithExternal.cacheDurationMinutes')) bridge.clearCache();
     if (['openWithExternal', 'files.exclude', 'search.exclude'].some(key => event.affectsConfiguration(key))) restartPreloading();
@@ -49,11 +66,12 @@ export function activate(context: vscode.ExtensionContext): void {
     return process.platform === 'win32' && config.get<boolean>('preloadEnabled', true)
       && config.get<number>('cacheDurationMinutes', 5) > 0;
   };
+  const activeTabUri = (): vscode.Uri | undefined =>
+    (vscode.window.tabGroups?.activeTabGroup?.activeTab?.input as { uri?: vscode.Uri } | undefined)?.uri;
   // Query the active tab's format ahead of time (configured formats only) so the picker usually finds a fresh list.
   const warmActiveTab = () => {
     if (!warmingEnabled()) return;
-    const input = vscode.window.tabGroups?.activeTabGroup?.activeTab?.input as { uri?: vscode.Uri } | undefined;
-    const uri = input?.uri;
+    const uri = activeTabUri();
     if (uri?.scheme !== 'file' || bridge.getCached(uri.fsPath)) return;
     const configured = normalizeExtensions(vscode.workspace.getConfiguration('openWithExternal')
       .get<string[]>('preloadExtensions', defaultPreloadExtensions));
@@ -67,9 +85,22 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   const tabSubscription = vscode.window.tabGroups?.onDidChangeTabs(scheduleWarming);
   context.subscriptions.push({ dispose: () => { clearTimeout(warmTimer); tabSubscription?.dispose(); } });
+  const getLastUsed = (filePath: string): string | undefined => {
+    const ext = path.win32.extname(filePath).toLowerCase();
+    if (!ext) return undefined;
+    const map = context.globalState?.get<Record<string, string>>(LAST_USED_KEY);
+    return map?.[ext];
+  };
+  const rememberLastUsed = (filePath: string, appId: string) => {
+    const ext = path.win32.extname(filePath).toLowerCase();
+    if (!ext || !context.globalState) return;
+    const current = context.globalState.get<Record<string, string>>(LAST_USED_KEY) ?? {};
+    if (current[ext]?.toLowerCase() === appId.toLowerCase()) return;
+    void context.globalState.update(LAST_USED_KEY, { ...current, [ext]: appId });
+  };
   const host: Host = {
     platform: process.platform,
-    activeFile: () => vscode.window.activeTextEditor?.document.uri,
+    activeFile: () => vscode.window.activeTextEditor?.document.uri ?? activeTabUri(),
     isFile: async filePath => (await fs.stat(filePath)).isFile(),
     prepareFile: async target => {
       const doc = vscode.workspace.textDocuments.find(document =>
@@ -95,20 +126,28 @@ export function activate(context: vscode.ExtensionContext): void {
       picker.matchOnDetail = false;
       picker.ignoreFocusOut = false;
       picker.busy = busy;
+      const refreshButton: vscode.QuickInputButton = {
+        iconPath: typeof vscode.ThemeIcon === 'function' ? new vscode.ThemeIcon('refresh') : (undefined as unknown as vscode.ThemeIcon),
+        tooltip: 'Refresh Applications'
+      };
+      picker.buttons = [refreshButton];
+      const lastUsedId = getLastUsed(filePath);
       const render = (apps: App[]) => {
         const identity = (item?: AppItem) => item?.choice?.kind === 'app' ? item.choice.app.id : item?.choice?.kind;
         const activeId = identity(picker.activeItems[0]);
-        const items = buildItems(apps);
+        const items = buildItems(apps, lastUsedId);
         picker.items = items;
         const active = activeId === undefined ? undefined : items.find(item => identity(item) === activeId);
         if (active) picker.activeItems = [active];
       };
       render(initialApps);
       const result = new Promise<Choice | undefined>(resolve => {
+        picker.onDidTriggerButton?.(button => {
+          if (button === refreshButton) onRefresh();
+        });
         picker.onDidAccept(() => {
           const choice = (picker.selectedItems[0] ?? picker.activeItems[0])?.choice;
           if (!choice) return;
-          if (choice.kind === 'refresh') { onRefresh(); return; }
           // While the list loads, typing filters down to the Windows option; Enter must not launch it by accident.
           if (choice.kind === 'native' && picker.busy && picker.value.trim() !== '') return;
           resolve(choice);
@@ -129,7 +168,8 @@ export function activate(context: vscode.ExtensionContext): void {
       const action = 'Open With Windows…';
       return await vscode.window.showWarningMessage(message, action) === action;
     },
-    error: async message => { await vscode.window.showErrorMessage(message); }
+    error: async message => { await vscode.window.showErrorMessage(message); },
+    onOpened: (filePath, app) => { rememberLastUsed(filePath, app.id); }
   };
   let running = false;
   context.subscriptions.push(vscode.commands.registerCommand('openWithExternal.open', async (uri?: vscode.Uri) => {

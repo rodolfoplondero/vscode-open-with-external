@@ -19,6 +19,7 @@ export interface Host {
   openPicker(filePath: string, apps: App[], busy: boolean, onRefresh: () => void): PickerSession;
   offerNative(message: string): Promise<boolean>;
   error(message: string): Promise<void>;
+  onOpened?(filePath: string, app: App): void;
 }
 export type Status = 'opened' | 'cancelled' | 'unsupported' | 'invalid' | 'failed';
 export async function runOpenExternal(
@@ -78,7 +79,10 @@ export async function runOpenExternal(
     if (!choice) return 'cancelled';
     if (choice.kind === 'native') await bridge.native(file.fsPath);
     else {
-      try { await bridge.open(file.fsPath, choice.app.id); }
+      try {
+        await bridge.open(file.fsPath, choice.app.id);
+        host.onOpened?.(file.fsPath, choice.app);
+      }
       catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         if (!await host.offerNative(`Could not open the file with ${choice.app.name}: ${detail}`)) return 'cancelled';

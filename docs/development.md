@@ -33,6 +33,8 @@ Press `F5` in VS Code to launch an Extension Development Host. Packaging outputs
 
 The extension queries `SHAssocEnumHandlers` for the file extension using `ASSOC_FILTER_RECOMMENDED`, reads application names through `IAssocHandler`, and launches the selected handler through `IDataObject`. File paths and handler IDs are sent as JSON over PowerShell's standard input without command-line interpolation.
 
+`list` and `open` requests run through a single persistent Windows PowerShell 5.1 STA worker (`bridge.ps1 -Worker`) that compiles `Associations.cs` once per window and exchanges single-line JSON over stdin/stdout, avoiding repeated PowerShell startups and C# compilations. `native` dialog requests run in a one-shot process with no timeout so an open Windows dialog never blocks discovery.
+
 ### Caching and background preloading
 
 - Cached application lists live in memory for the current VS Code window, keyed by lowercase file extension.
