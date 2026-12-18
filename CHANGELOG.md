@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 — 2026-12-18
+
+- Reject network share (UNC) paths across command validation, workspace scanning, and the PowerShell bridge.
+- Ignore symbolic links during background workspace scanning and prevent conditional exclusion (`when`) path traversal outside the workspace root.
+- Disable background preloading and tab warming in untrusted workspaces (`untrustedWorkspaces: "limited"`), starting automatically once workspace trust is granted.
+
 ## 0.3.0 — 2026-12-18
 
 - Reuse a single persistent Windows PowerShell 5.1 STA worker (`bridge.ps1 -Worker`) for `list` and `open` requests, avoiding repeated PowerShell startups and C# compilations.

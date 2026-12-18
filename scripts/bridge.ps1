@@ -8,6 +8,7 @@ $OutputEncoding = [Console]::OutputEncoding
 function Invoke-BridgeRequest($request) {
     if ($request.action -notin @('list', 'open', 'native')) { throw 'Invalid action.' }
     $filePath = [string]$request.filePath
+    if ($filePath -match '^(\\\\|//)') { throw 'Network (UNC) paths are not supported.' }
     if (-not [System.IO.File]::Exists($filePath)) { throw 'File does not exist or is not accessible.' }
     switch ($request.action) {
         'list' {

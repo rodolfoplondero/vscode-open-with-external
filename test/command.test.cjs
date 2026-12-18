@@ -66,6 +66,8 @@ test('rejects unsupported platforms, remote files, untitled documents, folders, 
   for (const [overrides, file, status] of [
     [{ platform: 'linux' }, target, 'unsupported'],
     [{}, { scheme: 'vscode-remote', fsPath: '/remote/a.txt' }, 'invalid'],
+    [{}, { scheme: 'file', fsPath: '\\\\server\\share\\a.txt' }, 'invalid'],
+    [{}, { scheme: 'file', fsPath: '//server/share/a.txt' }, 'invalid'],
     [{}, { scheme: 'untitled', fsPath: 'Untitled-1' }, 'invalid'],
     [{ isFile: async () => false }, target, 'invalid'],
     [{ activeFile: () => undefined }, undefined, 'invalid']

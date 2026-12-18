@@ -2,7 +2,7 @@
   "name": "open-with-external",
   "displayName": "Open With External Application",
   "description": "Open local files with compatible Windows applications from a searchable VS Code picker.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "rodolfoplondero",
   "author": {
     "name": "Rodolfo Londero"
@@ -38,7 +38,8 @@
   ],
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "Background preloading is disabled in untrusted workspaces; manual Open With commands remain available."
     },
     "virtualWorkspaces": {
       "supported": false
