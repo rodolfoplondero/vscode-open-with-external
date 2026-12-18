@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.4 — 2026-12-17
+
+- Streamline the README with Marketplace and Open VSX install instructions and move contributor/validation details to `docs/development.md`.
+
 ## 0.2.3 — 2026-11-26
 
 - Rename the repository to vscode-open-with-external and update the manifest links.
