@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
-const { WindowsBridge, createPowerShellRunner } = require('../dist/windows.js');
+const { WindowsBridge, createPowerShellRunner, createPersistentPowerShellRunner } = require('../dist/windows.js');
 
 test('cache shares results by case-insensitive extension until the configured TTL expires', async () => {
   let now = 0, queries = 0;
@@ -350,5 +350,146 @@ test('a query finishing after invalidate or clearCache does not refill the cache
     finish('[{"id":"editor","name":"Editor","recommended":true}]');
     await pending;
     assert.equal(bridge.peek('a.txt'), undefined);
+  }
+});
+
+function createFakeWorker(handler) {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    setImmediate(() => child.emit('close', null, 'SIGTERM'));
+    return true;
+  };
+  let buf = '';
+  child.stdin.on('data', chunk => {
+    buf += chunk.toString('utf8');
+    let idx;
+    while ((idx = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (line.trim()) handler(JSON.parse(line), child);
+    }
+  });
+  return child;
+}
+
+test('persistent worker reuses one PowerShell process for list and open and survives per-request errors', async () => {
+  const spawns = [];
+  const runner = createPersistentPowerShellRunner('C:\\ext', (_exe, args, options) => {
+    spawns.push({ args, options });
+    return createFakeWorker((req, child) => {
+      if (req.filePath === 'missing.txt') {
+        child.stdout.write(JSON.stringify({ ok: false, error: 'File does not exist.' }) + '\n');
+      } else if (req.action === 'list') {
+        child.stdout.write(JSON.stringify({ ok: true, data: [{ id: 'a', name: 'App', recommended: true }] }) + '\n');
+      } else {
+        child.stdout.write(JSON.stringify({ ok: true, data: {} }) + '\n');
+      }
+    });
+  });
+  try {
+    assert.equal(await runner({ action: 'list', filePath: 'a.txt' }), '[{"id":"a","name":"App","recommended":true}]');
+    await assert.rejects(runner({ action: 'list', filePath: 'missing.txt' }), /File does not exist/);
+    assert.equal(await runner({ action: 'open', filePath: 'a.txt', handlerId: 'a' }), '{}');
+    assert.equal(spawns.length, 1);
+    assert.ok(spawns[0].args.includes('-Worker'));
+    assert.ok(spawns[0].args.includes('-Sta'));
+    assert.equal(spawns[0].options.shell, false);
+  } finally {
+    runner.dispose();
+  }
+});
+
+test('persistent worker delegates native dialog to a one-shot process with no timeout', async () => {
+  const calls = [];
+  const runner = createPersistentPowerShellRunner('C:\\ext', (_exe, args, options) => {
+    calls.push({ worker: args.includes('-Worker'), timeout: options.timeout });
+    if (args.includes('-Worker')) {
+      return createFakeWorker((_req, child) => child.stdout.write('{"ok":true,"data":[]}\n'));
+    }
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdin = new PassThrough();
+    child.stdin.on('finish', () => { child.stdout.write('{}'); child.emit('close', 0); });
+    return child;
+  });
+  try {
+    await runner({ action: 'list', filePath: 'a.txt' });
+    await runner({ action: 'native', filePath: 'a.txt' });
+    assert.deepEqual(calls, [
+      { worker: true, timeout: undefined },
+      { worker: false, timeout: 0 }
+    ]);
+  } finally {
+    runner.dispose();
+  }
+});
+
+test('aborting an active persistent worker request kills and drains the worker, then respawns on next call', async () => {
+  let spawns = 0;
+  let firstChild;
+  const runner = createPersistentPowerShellRunner('C:\\ext', () => {
+    spawns++;
+    const child = createFakeWorker((_req, proc) => {
+      if (spawns === 2) proc.stdout.write('{"ok":true,"data":[]}\n');
+    });
+    if (spawns === 1) firstChild = child;
+    return child;
+  });
+  try {
+    const controller = new AbortController();
+    const pending = runner({ action: 'list', filePath: 'slow.txt' }, controller.signal);
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(firstChild.killed, true);
+    assert.equal(await runner({ action: 'list', filePath: 'fast.txt' }), '[]');
+    assert.equal(spawns, 2);
+  } finally {
+    runner.dispose();
+  }
+});
+
+test('aborting a queued persistent worker request rejects without killing the worker', async () => {
+  let spawns = 0;
+  let releaseFirst;
+  const runner = createPersistentPowerShellRunner('C:\\ext', () => {
+    spawns++;
+    return createFakeWorker((req, child) => {
+      if (req.filePath === 'first.txt') releaseFirst = () => child.stdout.write('{"ok":true,"data":[]}\n');
+      else child.stdout.write('{"ok":true,"data":[]}\n');
+    });
+  });
+  try {
+    const first = runner({ action: 'list', filePath: 'first.txt' });
+    const controller = new AbortController();
+    const queued = runner({ action: 'list', filePath: 'second.txt' }, controller.signal);
+    controller.abort();
+    await assert.rejects(queued, { name: 'AbortError' });
+    releaseFirst();
+    assert.equal(await first, '[]');
+    assert.equal(await runner({ action: 'list', filePath: 'third.txt' }), '[]');
+    assert.equal(spawns, 1);
+  } finally {
+    runner.dispose();
+  }
+});
+
+test('persistent worker enforces timeout and respawns cleanly', async () => {
+  let spawns = 0;
+  const runner = createPersistentPowerShellRunner('C:\\ext', () => {
+    spawns++;
+    return createFakeWorker((_req, child) => {
+      if (spawns === 2) child.stdout.write('{"ok":true,"data":[]}\n');
+    });
+  }, 30);
+  try {
+    await assert.rejects(runner({ action: 'list', filePath: 'hang.txt' }), /30 seconds/);
+    assert.equal(await runner({ action: 'list', filePath: 'ok.txt' }), '[]');
+    assert.equal(spawns, 2);
+  } finally {
+    runner.dispose();
   }
 });

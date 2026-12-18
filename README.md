@@ -11,16 +11,16 @@ A **VS Code extension for Windows**: right-click a file, choose **Open With Exte
   code --install-extension rodolfoplondero.open-with-external
   ```
 - **Open VSX (VSCodium and compatible editors):** install from the [Open VSX listing](https://open-vsx.org/extension/rodolfoplondero/open-with-external).
-- **Manual VSIX:** download `open-with-external-0.2.5.vsix` from [GitHub Releases](https://github.com/rodolfoplondero/vscode-open-with-external/releases) and install via **Extensions (`Ctrl+Shift+X`) → … → Install from VSIX…** or `code --install-extension .\open-with-external-0.2.5.vsix`.
+- **Manual VSIX:** download `open-with-external-0.3.0.vsix` from [GitHub Releases](https://github.com/rodolfoplondero/vscode-open-with-external/releases) and install via **Extensions (`Ctrl+Shift+X`) → … → Install from VSIX…** or `code --install-extension .\open-with-external-0.3.0.vsix`.
 
 Requires **Windows 10/11** (Windows PowerShell 5.1) and **VS Code 1.96+**. No Node.js or build tools are required.
 
 ## Usage
 
-- Right-click a file in the **Explorer**, **editor**, or **editor tab** and choose **Open With External Application…**, or run **File: Open With External Application…** from the Command Palette (`Ctrl+Shift+P`).
-- The picker opens immediately, showing cached results if available while refreshing from Windows in the background.
+- Right-click a file in the **Explorer**, **editor**, or **editor tab** and choose **Open With External Application…**, or run **File: Open With External Application…** from the Command Palette (`Ctrl+Shift+P`) — works for both text editors and non-text tabs (images, PDFs, custom editors).
+- The picker opens immediately, showing cached results if available while refreshing from Windows in the background, with the most recently used application for that file extension pinned to the top.
 - Type to filter by application name and press `Enter` to open, or `Esc` to dismiss.
-- Choose **Refresh Applications** to re-query Windows in place, or **Choose Another Application in Windows…** to open the native Windows dialog (always available even while filtering).
+- Click the **Refresh Applications** (`↻`) button in the picker title bar to re-query Windows in place, or select **Choose Another Application in Windows…** to open the native Windows dialog (always available even while filtering).
 - For unsaved files, choose **Save and Open**, **Open Saved Version**, or cancel.
 
 ## Settings

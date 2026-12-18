@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 — 2026-12-18
+
+- Reuse a single persistent Windows PowerShell 5.1 STA worker (`bridge.ps1 -Worker`) for `list` and `open` requests, avoiding repeated PowerShell startups and C# compilations.
+- Support invoking **File: Open With External Application…** from the Command Palette or keybindings when the active tab is a non-text editor (images, PDFs, custom editors).
+- Pin the most recently used application per file extension to the top of the picker (`Recently used`).
+- Move **Refresh Applications** to a title-bar button in the Quick Pick.
+
 ## 0.2.5 — 2026-12-18
 
 - Keep the README focused solely on end-user installation and usage instructions.
